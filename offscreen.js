@@ -19,7 +19,7 @@ let reconnectTimer = null;
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "START_MCP_SERVER") {
     const renamed = config && config.name !== msg.browserName;
-    config = { id: msg.instanceId, name: msg.browserName, mode: normalizeMode(msg.aiAccess) };
+    config = { id: msg.instanceId, name: msg.browserName, mode: normalizeMode(msg.aiAccess), forceAt: msg.forceAt || 0 };
     wantConnected = true;
     if (renamed && ws?.readyState === WebSocket.OPEN) {
       reconnectNow();
@@ -31,10 +31,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "APPLY_AI_ACCESS") {
-    if (config) config.mode = normalizeMode(msg.aiAccess);
-    if (config && ws?.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ jsonrpc: "2.0", method: "notifications/set_ai_access", params: { mode: config.mode } }));
-    }
+    if (config) Object.assign(config, { mode: normalizeMode(msg.aiAccess), forceAt: msg.forceAt || 0 });
+    if (ws?.readyState === WebSocket.OPEN) sendAiAccess(ws);
     sendResponse({ ok: true });
     return false;
   }
@@ -52,6 +50,14 @@ chrome.runtime.sendMessage({ type: "OFFSCREEN_READY" }).catch(() => {});
 
 function normalizeMode(mode) {
   return AI_ACCESS_MODES.includes(mode) ? mode : "auto";
+}
+
+function sendAiAccess(socket) {
+  socket.send(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "notifications/set_ai_access",
+    params: { mode: config.mode, forceAt: config.forceAt }
+  }));
 }
 
 function reconnectNow() {
@@ -73,7 +79,8 @@ function connectToRelay() {
   if (!wantConnected || !config) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 
-  const params = new URLSearchParams({ id: config.id, name: config.name, mode: config.mode });
+  const sent = { mode: config.mode, forceAt: config.forceAt };
+  const params = new URLSearchParams({ id: config.id, name: config.name, mode: sent.mode, forceAt: String(sent.forceAt) });
 
   try {
     const socket = new WebSocket(`${RELAY_WS_URL}/?${params}`);
@@ -82,11 +89,12 @@ function connectToRelay() {
       try {
         const msg = JSON.parse(event.data);
         if (msg.method === "notifications/relay_accepted") {
+          if (config.mode !== sent.mode || config.forceAt !== sent.forceAt) sendAiAccess(socket);
           chrome.runtime.sendMessage({ type: "CLIENT_CONNECTED", clientId: "extension" });
           return;
         }
         if (msg.method === "notifications/ai_access") {
-          config.mode = normalizeMode(msg.params?.mode);
+          Object.assign(config, { mode: normalizeMode(msg.params?.mode), forceAt: 0 });
           chrome.runtime.sendMessage({ type: "AI_ACCESS_CHANGED", aiAccess: config.mode, forcedBy: msg.params?.forcedBy || null });
           return;
         }

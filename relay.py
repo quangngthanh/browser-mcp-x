@@ -81,6 +81,7 @@ WS_PORT = 9274  # WebSocket port for extension connection
 VERSION = "0.5.0"
 AI_ACCESS_MODES = ("auto", "force", "block")
 _connection_order = itertools.count(1)
+_instance_orders = {}
 
 # ─── WebSocket Server (hand-rolled, zero deps) ───
 
@@ -138,7 +139,7 @@ class ExtensionClient:
         self.instance_id = instance_id or uuid.uuid4().hex
         self.name = name or "Unnamed browser"
         self.mode = mode if mode in AI_ACCESS_MODES else "auto"
-        self.order = next(_connection_order)
+        self.order = _instance_orders.setdefault(self.instance_id, next(_connection_order))
         self.alive = True
         self._buf = b""
         self._send_lock = threading.Lock()
@@ -245,6 +246,7 @@ SESSION_HEADER = "X-BrowserMCPX-Session"
 LOCAL_SESSION_ID = os.environ.get("BROWSER_MCP_X_SESSION") or uuid.uuid4().hex
 last_browser_by_session = {}
 session_browser = {}
+force_owner = None
 
 
 class RoutingError(Exception):
@@ -317,20 +319,32 @@ def resolve_browser(session_id: str, requested: str = None) -> "ExtensionClient"
         return target
 
 
-def set_client_mode(client: "ExtensionClient", mode: str):
-    """Caller holds extension_lock. Returns clients that lost Force."""
-    client.mode = mode
+def set_client_mode(client: "ExtensionClient", mode: str, force_at: float = 0) -> list:
+    """Caller holds extension_lock. Returns (client, forced_by) pairs that must drop back to Auto.
+
+    The most recent Force wins, so a browser that was forced, went offline and
+    missed a later Force elsewhere is demoted when it reconnects.
+    """
+    global force_owner
     if mode != "force":
+        client.mode = mode
+        if force_owner and force_owner["id"] == client.instance_id:
+            force_owner = None
         return []
+    if force_owner and force_owner["id"] != client.instance_id and force_owner["at"] > force_at:
+        client.mode = "auto"
+        return [(client, force_owner["name"])]
+    client.mode = "force"
+    force_owner = {"id": client.instance_id, "at": force_at, "name": client.name}
     demoted = [c for c in clients.values() if c is not client and c.mode == "force"]
     for c in demoted:
         c.mode = "auto"
-    return demoted
+    return [(c, client.name) for c in demoted]
 
 
-def notify_demoted(demoted: list, forced_by: str):
-    for c in demoted:
-        print(f"[Browser MCP X] '{c.name}' lost Force to '{forced_by}'", file=sys.stderr)
+def notify_demoted(demoted: list):
+    for c, forced_by in demoted:
+        print(f"[Browser MCP X] '{c.name}' set back to Auto: Force is on '{forced_by}'", file=sys.stderr)
         c.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/ai_access",
                            "params": {"mode": "auto", "forcedBy": forced_by}}))
 
@@ -358,6 +372,10 @@ def handle_extension_connection(conn, addr):
         instance_id = (query.get("id") or [""])[0]
         browser_name = (query.get("name") or [""])[0][:60]
         mode = (query.get("mode") or ["auto"])[0]
+        try:
+            force_at = float((query.get("forceAt") or ["0"])[0])
+        except ValueError:
+            force_at = 0
         headers = {}
         for line in handshake_data.split("\r\n")[1:]:
             if ":" in line:
@@ -393,11 +411,11 @@ def handle_extension_connection(conn, addr):
     with extension_lock:
         replaced = clients.get(client.instance_id)
         clients[client.instance_id] = client
-        demoted = set_client_mode(client, client.mode)
+        demoted = set_client_mode(client, client.mode, force_at)
         client.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/relay_accepted"}))
     if replaced:
         replaced.close()
-    notify_demoted(demoted, client.name)
+    notify_demoted(demoted)
     print(f"[Browser MCP X] Browser connected: '{client.name}' (AI access: {client.mode})", file=sys.stderr)
 
     # Listen for responses from extension. If an HTTP /mcp request is waiting
@@ -420,11 +438,16 @@ def handle_extension_connection(conn, addr):
                 if "method" not in parsed:
                     continue
                 if parsed["method"] == "notifications/set_ai_access":
-                    new_mode = (parsed.get("params") or {}).get("mode")
+                    params = parsed.get("params") or {}
+                    new_mode = params.get("mode")
                     if new_mode in AI_ACCESS_MODES:
+                        try:
+                            at = float(params.get("forceAt") or 0)
+                        except (TypeError, ValueError):
+                            at = 0
                         with extension_lock:
-                            demoted = set_client_mode(client, new_mode)
-                        notify_demoted(demoted, client.name)
+                            demoted = set_client_mode(client, new_mode, at)
+                        notify_demoted(demoted)
                         print(f"[Browser MCP X] '{client.name}' AI access: {new_mode}", file=sys.stderr)
                     continue
                 sys.stdout.write(json.dumps(parsed, ensure_ascii=False) + "\n")

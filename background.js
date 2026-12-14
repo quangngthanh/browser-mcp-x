@@ -2238,8 +2238,8 @@ async function getBrowserIdentity() {
 
 async function sendStartToOffscreen() {
   const { instanceId, browserName } = await getBrowserIdentity();
-  const { aiAccess } = await chrome.storage.local.get("aiAccess");
-  chrome.runtime.sendMessage({ type: "START_MCP_SERVER", instanceId, browserName, aiAccess: aiAccess || "auto" }).catch(() => {});
+  const { aiAccess, forceAt } = await chrome.storage.local.get(["aiAccess", "forceAt"]);
+  chrome.runtime.sendMessage({ type: "START_MCP_SERVER", instanceId, browserName, aiAccess: aiAccess || "auto", forceAt: forceAt || 0 }).catch(() => {});
 }
 
 const AI_ACCESS_BADGES = {
@@ -2353,8 +2353,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "SET_AI_ACCESS") {
     const aiAccess = AI_ACCESS_BADGES[msg.aiAccess] ? msg.aiAccess : "auto";
-    chrome.storage.local.set({ aiAccess, forcedBy: null }).then(() => {
-      chrome.runtime.sendMessage({ type: "APPLY_AI_ACCESS", aiAccess }).catch(() => {});
+    const forceAt = aiAccess === "force" ? Date.now() : 0;
+    chrome.storage.local.set({ aiAccess, forceAt, forcedBy: null }).then(() => {
+      chrome.runtime.sendMessage({ type: "APPLY_AI_ACCESS", aiAccess, forceAt }).catch(() => {});
       if (wsClients.size) applyConnectedBadge();
       sendResponse({ ok: true });
     });
@@ -2362,7 +2363,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "AI_ACCESS_CHANGED") {
-    chrome.storage.local.set({ aiAccess: msg.aiAccess, forcedBy: msg.forcedBy || null }).then(() => {
+    chrome.storage.local.set({ aiAccess: msg.aiAccess, forceAt: 0, forcedBy: msg.forcedBy || null }).then(() => {
       if (wsClients.size) applyConnectedBadge();
     });
     sendResponse({ ok: true });
