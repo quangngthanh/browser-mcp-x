@@ -730,7 +730,7 @@ async function executeTool(toolName, args, overrideTabId = null, sessionId = DEF
     case "click_text": {
       const targetText = fixMojibake(args.text ?? args.targetText ?? "");
       const isPartial = args.partial !== false;
-      const { found, result } = await runInBestFrame(tab.id, (probe, searchText, partial) => {
+      const { found, result } = await runInBestFrame(tab.id, (probe, searchText, partial, nonce) => {
           if (!searchText) return probe ? null : "Error: No search text provided";
 
           const CP1252_MAP = {
@@ -831,8 +831,9 @@ async function executeTool(toolName, args, overrideTabId = null, sessionId = DEF
             }
           }
 
-          const stashed = probe ? null : globalThis.__bmxClickTextMatch;
-          globalThis.__bmxClickTextMatch = null;
+          const slot = globalThis.__bmxClickTextMatch;
+          const stashed = !probe && slot?.nonce === nonce ? slot.el : null;
+          if (slot?.nonce === nonce) globalThis.__bmxClickTextMatch = null;
           if (stashed?.isConnected) {
             bestMatch = stashed;
           } else {
@@ -856,7 +857,7 @@ async function executeTool(toolName, args, overrideTabId = null, sessionId = DEF
           }
 
           if (probe) {
-            globalThis.__bmxClickTextMatch = bestMatch;
+            if (bestMatch) globalThis.__bmxClickTextMatch = { nonce, el: bestMatch };
             return bestMatch ? { tier: bestTier, score: bestScore } : null;
           }
 
@@ -880,7 +881,7 @@ async function executeTool(toolName, args, overrideTabId = null, sessionId = DEF
           }
 
           return `No element found with text: "${searchText}"`;
-      }, [targetText, isPartial], { rank: (r) => (r ? r.tier * 1e6 + r.score : null) });
+      }, [targetText, isPartial, crypto.randomUUID()], { rank: (r) => (r ? r.tier * 1e6 + r.score : null) });
       return { content: [{ type: "text", text: found ? result : `No element found with text: "${targetText}"` }] };
     }
 
@@ -1074,16 +1075,22 @@ async function executeTool(toolName, args, overrideTabId = null, sessionId = DEF
             for (const [sel, val] of Object.entries(frameFields)) {
               const el = document.querySelector(sel);
               if (!el) { out[sel] = "not found"; continue; }
-              el.focus();
-              const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype
-                : el.tagName === "SELECT" ? HTMLSelectElement.prototype
-                : HTMLInputElement.prototype;
-              const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-              if (setter) setter.call(el, val);
-              else el.value = val;
-              el.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertReplacementText" }));
-              el.dispatchEvent(new Event("change", { bubbles: true }));
-              out[sel] = "filled";
+              try {
+                el.focus();
+                const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
+                  : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype
+                  : el instanceof HTMLInputElement ? HTMLInputElement.prototype
+                  : null;
+                const setter = proto && Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                if (setter) setter.call(el, val);
+                else if (el.isContentEditable) el.textContent = val;
+                else el.value = val;
+                el.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertReplacementText" }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+                out[sel] = "filled";
+              } catch (e) {
+                out[sel] = `error: ${e.message}`;
+              }
             }
             return out;
           },

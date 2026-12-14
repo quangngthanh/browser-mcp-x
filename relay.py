@@ -499,16 +499,17 @@ def text_result(text: str, is_error: bool = False) -> dict:
 def annotate_browser_switch(resp: dict, session_id: str, client: "ExtensionClient") -> dict:
     previous = last_browser_by_session.get(session_id)
     last_browser_by_session[session_id] = (client.instance_id, client.name)
-    result = resp.get("result")
-    if previous is None or previous[0] == client.instance_id or not isinstance(result, dict):
+    if previous is None or previous[0] == client.instance_id:
         return resp
-    notice = {
-        "type": "text",
-        "text": f"[Browser MCP X] This call ran in browser '{client.name}' (previous call: '{previous[1]}'). "
-                f"Tab IDs and page state belong to each browser; do not reuse them across browsers.",
-    }
+    notice = (f"[Browser MCP X] This call ran in browser '{client.name}' (previous call: '{previous[1]}'). "
+              f"Tab IDs and page state belong to each browser; do not reuse them across browsers.")
     resp = dict(resp)
-    resp["result"] = {**result, "content": [notice] + list(result.get("content") or [])}
+    result = resp.get("result")
+    error = resp.get("error")
+    if isinstance(result, dict):
+        resp["result"] = {**result, "content": [{"type": "text", "text": notice}] + list(result.get("content") or [])}
+    elif isinstance(error, dict):
+        resp["error"] = {**error, "message": f"{notice} {error.get('message', '')}".strip()}
     return resp
 
 
