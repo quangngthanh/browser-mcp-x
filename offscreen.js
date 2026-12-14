@@ -10,25 +10,30 @@ let ws = null;
 // binds to 127.0.0.1.
 const RELAY_WS_URL = "ws://127.0.0.1:9274";
 const RECONNECT_MS = 3000;
-const STANDBY_RETRY_MS = 5000;
-const CLOSE_BUSY = 4001;
-const CLOSE_TAKEN_OVER = 4002;
+const AI_ACCESS_MODES = ["auto", "force", "block"];
 
 let config = null;
 let wantConnected = false;
 let reconnectTimer = null;
-let inStandby = false;
-let standbyBrowser = null;
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "START_MCP_SERVER") {
     const renamed = config && config.name !== msg.browserName;
-    config = { id: msg.instanceId, name: msg.browserName };
+    config = { id: msg.instanceId, name: msg.browserName, mode: normalizeMode(msg.aiAccess) };
     wantConnected = true;
-    if (msg.takeover || (renamed && ws?.readyState === WebSocket.OPEN)) {
-      reconnectNow(Boolean(msg.takeover));
+    if (renamed && ws?.readyState === WebSocket.OPEN) {
+      reconnectNow();
     } else {
-      connectToRelay(false);
+      connectToRelay();
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === "APPLY_AI_ACCESS") {
+    if (config) config.mode = normalizeMode(msg.aiAccess);
+    if (config && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ jsonrpc: "2.0", method: "notifications/set_ai_access", params: { mode: config.mode } }));
     }
     sendResponse({ ok: true });
     return false;
@@ -45,26 +50,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 chrome.runtime.sendMessage({ type: "OFFSCREEN_READY" }).catch(() => {});
 
-function reconnectNow(takeover) {
+function normalizeMode(mode) {
+  return AI_ACCESS_MODES.includes(mode) ? mode : "auto";
+}
+
+function reconnectNow() {
   clearTimeout(reconnectTimer);
   if (ws) {
     ws.onclose = null;
     ws.close();
     ws = null;
   }
-  connectToRelay(takeover);
+  connectToRelay();
 }
 
 function scheduleReconnect(delay = RECONNECT_MS) {
   clearTimeout(reconnectTimer);
-  if (wantConnected) reconnectTimer = setTimeout(() => connectToRelay(false), delay);
+  if (wantConnected) reconnectTimer = setTimeout(connectToRelay, delay);
 }
 
-function connectToRelay(takeover) {
+function connectToRelay() {
   if (!wantConnected || !config) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 
-  const params = new URLSearchParams({ id: config.id, name: config.name, takeover: takeover ? "1" : "0" });
+  const params = new URLSearchParams({ id: config.id, name: config.name, mode: config.mode });
 
   try {
     const socket = new WebSocket(`${RELAY_WS_URL}/?${params}`);
@@ -73,9 +82,12 @@ function connectToRelay(takeover) {
       try {
         const msg = JSON.parse(event.data);
         if (msg.method === "notifications/relay_accepted") {
-          inStandby = false;
-          standbyBrowser = null;
           chrome.runtime.sendMessage({ type: "CLIENT_CONNECTED", clientId: "extension" });
+          return;
+        }
+        if (msg.method === "notifications/ai_access") {
+          config.mode = normalizeMode(msg.params?.mode);
+          chrome.runtime.sendMessage({ type: "AI_ACCESS_CHANGED", aiAccess: config.mode, forcedBy: msg.params?.forcedBy || null });
           return;
         }
         chrome.runtime.sendMessage({ type: "MCP_REQUEST", data: msg }, (response) => {
@@ -94,26 +106,6 @@ function connectToRelay(takeover) {
 
     socket.onclose = (event) => {
       if (ws === socket) ws = null;
-
-      if (event.code === CLOSE_BUSY) {
-        if (!inStandby || standbyBrowser !== event.reason) {
-          inStandby = true;
-          standbyBrowser = event.reason;
-          chrome.runtime.sendMessage({ type: "RELAY_STANDBY", activeBrowser: event.reason });
-        }
-        scheduleReconnect(STANDBY_RETRY_MS);
-        return;
-      }
-
-      inStandby = false;
-      standbyBrowser = null;
-
-      if (event.code === CLOSE_TAKEN_OVER) {
-        wantConnected = false;
-        chrome.runtime.sendMessage({ type: "RELAY_TAKEN_OVER", activeBrowser: event.reason });
-        return;
-      }
-
       chrome.runtime.sendMessage({ type: "CLIENT_DISCONNECTED", clientId: "extension" });
       scheduleReconnect();
     };

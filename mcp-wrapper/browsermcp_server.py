@@ -99,7 +99,7 @@ def handle_initialize(msg_id):
         "result": {
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {}, "logging": {}},
-            "serverInfo": {"name": "browser-mcp-x-server", "version": "0.4.1"},
+            "serverInfo": {"name": "browser-mcp-x-server", "version": "0.5.0"},
         }
     }
 

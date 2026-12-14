@@ -78,7 +78,9 @@ def fix_args_mojibake(obj):
 
 MCP_PORT = 9275
 WS_PORT = 9274  # WebSocket port for extension connection
-VERSION = "0.4.1"
+VERSION = "0.5.0"
+AI_ACCESS_MODES = ("auto", "force", "block")
+_connection_order = itertools.count(1)
 
 # ─── WebSocket Server (hand-rolled, zero deps) ───
 
@@ -130,11 +132,13 @@ class WebSocketFrame:
 
 
 class ExtensionClient:
-    def __init__(self, conn, addr, instance_id: str = "", name: str = ""):
+    def __init__(self, conn, addr, instance_id: str = "", name: str = "", mode: str = "auto"):
         self.conn = conn
         self.addr = addr
-        self.instance_id = instance_id
+        self.instance_id = instance_id or uuid.uuid4().hex
         self.name = name or "Unnamed browser"
+        self.mode = mode if mode in AI_ACCESS_MODES else "auto"
+        self.order = next(_connection_order)
         self.alive = True
         self._buf = b""
         self._send_lock = threading.Lock()
@@ -232,21 +236,106 @@ class ExtensionClient:
             pass
 
 
-extension_client = None
+clients = {}
 extension_lock = threading.Lock()
 pending_responses = {}
 pending_lock = threading.Lock()
 _internal_ids = itertools.count(1)
 SESSION_HEADER = "X-BrowserMCPX-Session"
 LOCAL_SESSION_ID = os.environ.get("BROWSER_MCP_X_SESSION") or uuid.uuid4().hex
-CLOSE_BUSY = 4001
-CLOSE_TAKEN_OVER = 4002
 last_browser_by_session = {}
-standby_logged = set()
+session_browser = {}
+
+
+class RoutingError(Exception):
+    pass
+
+
+def live_clients() -> list:
+    """Caller holds extension_lock."""
+    return sorted((c for c in clients.values() if c.alive), key=lambda c: c.order)
+
+
+def browser_labels(live: list) -> dict:
+    counts = {}
+    for c in live:
+        counts[c.name.lower()] = counts.get(c.name.lower(), 0) + 1
+    return {c.instance_id: c.name if counts[c.name.lower()] == 1 else f"{c.name} ({c.instance_id[:6]})" for c in live}
+
+
+def match_browser(requested: str, live: list, labels: dict):
+    key = requested.strip().lower()
+    for c in live:
+        if key in (c.instance_id.lower(), labels[c.instance_id].lower()):
+            return c
+    by_name = [c for c in live if c.name.lower() == key]
+    if len(by_name) > 1:
+        raise RoutingError(f"Several browsers are named '{requested}': "
+                           + ", ".join(f"'{labels[c.instance_id]}'" for c in by_name) + ". Use one of these labels.")
+    return by_name[0] if by_name else None
+
+
+def describe_available(live: list, labels: dict) -> str:
+    usable = [f"'{labels[c.instance_id]}'" for c in live if c.mode != "block"]
+    return "Available: " + (", ".join(usable) if usable else "none (all blocked by the user)") + "."
+
+
+def resolve_browser(session_id: str, requested: str = None) -> "ExtensionClient":
+    """Pick the browser for a call: explicit browser arg, else forced, else session default, else first usable."""
+    with extension_lock:
+        live = live_clients()
+        if not live:
+            raise RoutingError("Browser extension not connected. Open Browser MCP X and click Start.")
+        labels = browser_labels(live)
+        forced = next((c for c in live if c.mode == "force"), None)
+
+        if requested:
+            target = match_browser(requested, live, labels)
+            if not target:
+                raise RoutingError(f"Browser '{requested}' is not connected. {describe_available(live, labels)}")
+        else:
+            if forced:
+                return forced
+            selected_id = session_browser.get(session_id)
+            if selected_id:
+                target = next((c for c in live if c.instance_id == selected_id), None)
+                if not target:
+                    raise RoutingError("The browser selected for this session is no longer connected. "
+                                       f"Call select_browser again. {describe_available(live, labels)}")
+            else:
+                target = next((c for c in live if c.mode != "block"), None)
+                if not target:
+                    raise RoutingError("All connected browsers are blocked by the user in the Browser MCP X popup.")
+
+        if forced and target is not forced:
+            raise RoutingError(f"Browser '{labels[target.instance_id]}' is not available: the user forced "
+                               f"'{labels[forced.instance_id]}' in the popup. Use browser=\"{labels[forced.instance_id]}\" "
+                               "or ask the user to change it.")
+        if target.mode == "block":
+            raise RoutingError(f"Browser '{labels[target.instance_id]}' is blocked by the user in the popup. "
+                               f"{describe_available(live, labels)}")
+        return target
+
+
+def set_client_mode(client: "ExtensionClient", mode: str):
+    """Caller holds extension_lock. Returns clients that lost Force."""
+    client.mode = mode
+    if mode != "force":
+        return []
+    demoted = [c for c in clients.values() if c is not client and c.mode == "force"]
+    for c in demoted:
+        c.mode = "auto"
+    return demoted
+
+
+def notify_demoted(demoted: list, forced_by: str):
+    for c in demoted:
+        print(f"[Browser MCP X] '{c.name}' lost Force to '{forced_by}'", file=sys.stderr)
+        c.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/ai_access",
+                           "params": {"mode": "auto", "forcedBy": forced_by}}))
 
 
 def handle_extension_connection(conn, addr):
-    global extension_client
     print(f"[Browser MCP X] Extension connected from {addr}", file=sys.stderr)
 
     # Send MCP initialize to verify connection
@@ -268,7 +357,7 @@ def handle_extension_connection(conn, addr):
         query = parse_qs(urlparse(request_line[1]).query) if len(request_line) > 1 else {}
         instance_id = (query.get("id") or [""])[0]
         browser_name = (query.get("name") or [""])[0][:60]
-        takeover = (query.get("takeover") or ["0"])[0] == "1"
+        mode = (query.get("mode") or ["auto"])[0]
         headers = {}
         for line in handshake_data.split("\r\n")[1:]:
             if ":" in line:
@@ -300,25 +389,16 @@ def handle_extension_connection(conn, addr):
         conn.close()
         return
 
-    client = ExtensionClient(conn, addr, instance_id, browser_name)
-    replaced = None
+    client = ExtensionClient(conn, addr, instance_id, browser_name, mode)
     with extension_lock:
-        current = extension_client if extension_client and extension_client.alive else None
-        same_instance = current and instance_id and current.instance_id == instance_id
-        if current and not takeover and not same_instance:
-            if instance_id not in standby_logged:
-                standby_logged.add(instance_id)
-                print(f"[Browser MCP X] '{client.name}' on standby: '{current.name}' is active", file=sys.stderr)
-            client.close(CLOSE_BUSY, current.name)
-            return
-        standby_logged.discard(instance_id)
-        replaced = current
-        extension_client = client
+        replaced = clients.get(client.instance_id)
+        clients[client.instance_id] = client
+        demoted = set_client_mode(client, client.mode)
         client.send(json.dumps({"jsonrpc": "2.0", "method": "notifications/relay_accepted"}))
     if replaced:
-        replaced.close(CLOSE_TAKEN_OVER, client.name)
-        print(f"[Browser MCP X] '{client.name}' took over from '{replaced.name}'", file=sys.stderr)
-    print(f"[Browser MCP X] Active browser: '{client.name}'", file=sys.stderr)
+        replaced.close()
+    notify_demoted(demoted, client.name)
+    print(f"[Browser MCP X] Browser connected: '{client.name}' (AI access: {client.mode})", file=sys.stderr)
 
     # Listen for responses from extension. If an HTTP /mcp request is waiting
     # for this JSON-RPC id, deliver it there; otherwise forward to stdout for
@@ -339,15 +419,23 @@ def handle_extension_connection(conn, addr):
                     continue
                 if "method" not in parsed:
                     continue
+                if parsed["method"] == "notifications/set_ai_access":
+                    new_mode = (parsed.get("params") or {}).get("mode")
+                    if new_mode in AI_ACCESS_MODES:
+                        with extension_lock:
+                            demoted = set_client_mode(client, new_mode)
+                        notify_demoted(demoted, client.name)
+                        print(f"[Browser MCP X] '{client.name}' AI access: {new_mode}", file=sys.stderr)
+                    continue
                 sys.stdout.write(json.dumps(parsed, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
             except Exception:
                 pass
 
-    print("[Browser MCP X] Extension disconnected", file=sys.stderr)
+    print(f"[Browser MCP X] Browser disconnected: '{client.name}'", file=sys.stderr)
     with extension_lock:
-        if extension_client is client:
-            extension_client = None
+        if clients.get(client.instance_id) is client:
+            del clients[client.instance_id]
 
 
 def try_bind_ws_server():
@@ -389,7 +477,7 @@ def load_tools_file():
 
 def is_extension_connected() -> bool:
     with extension_lock:
-        return bool(extension_client and extension_client.alive)
+        return bool(live_clients())
 
 
 def wait_for_extension(timeout: float = 15.0) -> bool:
@@ -401,6 +489,13 @@ def wait_for_extension(timeout: float = 15.0) -> bool:
     return False
 
 
+def text_result(text: str, is_error: bool = False) -> dict:
+    result = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        result["isError"] = True
+    return result
+
+
 def annotate_browser_switch(resp: dict, session_id: str, client: "ExtensionClient") -> dict:
     previous = last_browser_by_session.get(session_id)
     last_browser_by_session[session_id] = (client.instance_id, client.name)
@@ -409,15 +504,86 @@ def annotate_browser_switch(resp: dict, session_id: str, client: "ExtensionClien
         return resp
     notice = {
         "type": "text",
-        "text": f"[Browser MCP X] WARNING: active browser changed from '{previous[1]}' to '{client.name}'. "
-                f"Tab IDs and page state from the previous browser are no longer valid.",
+        "text": f"[Browser MCP X] This call ran in browser '{client.name}' (previous call: '{previous[1]}'). "
+                f"Tab IDs and page state belong to each browser; do not reuse them across browsers.",
     }
     resp = dict(resp)
     resp["result"] = {**result, "content": [notice] + list(result.get("content") or [])}
     return resp
 
 
-def call_extension_sync(msg: dict, timeout: float = 30.0, session_id: str = None) -> dict:
+BROWSER_ARG_SCHEMA = {
+    "type": "string",
+    "description": "Optional. Name of the browser (Chrome profile) to run this call in, as shown by list_browsers. "
+                   "Omit to use the session's selected browser.",
+}
+
+RELAY_TOOLS = [
+    {
+        "name": "list_browsers",
+        "description": "List the browsers (Chrome profiles) connected to Browser MCP X, with the AI access the user "
+                       "set for each (auto, force, block) and which one this session uses by default.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "select_browser",
+        "description": "Choose the default browser (Chrome profile) for this session's later tool calls. "
+                       "Any single call can still target another browser with its `browser` argument.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"browser": {"type": "string", "description": "Browser name from list_browsers."}},
+            "required": ["browser"],
+        },
+    },
+]
+
+
+def with_relay_tools(tools: list) -> list:
+    out = []
+    for tool in tools:
+        tool = dict(tool)
+        schema = dict(tool.get("inputSchema") or {"type": "object"})
+        props = dict(schema.get("properties") or {})
+        props.setdefault("browser", BROWSER_ARG_SCHEMA)
+        schema["properties"] = props
+        tool["inputSchema"] = schema
+        out.append(tool)
+    return out + RELAY_TOOLS
+
+
+def list_browsers_text(session_id: str) -> str:
+    with extension_lock:
+        live = live_clients()
+        if not live:
+            return "No browser connected. Ask the user to open Browser MCP X and click Start."
+        labels = browser_labels(live)
+        selected_id = session_browser.get(session_id)
+        forced = next((c for c in live if c.mode == "force"), None)
+        default = None if selected_id else next((c for c in live if c.mode != "block"), None)
+        lines = ["Connected browsers:"]
+        for c in live:
+            notes = {"auto": "auto", "force": "forced by user: every call runs here",
+                     "block": "blocked by user: AI may not use it"}[c.mode]
+            if c.instance_id == selected_id:
+                notes += ", selected for this session"
+            elif c is default and not forced:
+                notes += ", default for this session"
+            lines.append(f"- {labels[c.instance_id]} ({notes})")
+    return "\n".join(lines)
+
+
+def handle_relay_tool(name: str, args: dict, session_id: str) -> dict:
+    if name == "list_browsers":
+        return text_result(list_browsers_text(session_id))
+    requested = str(args.get("browser") or "").strip()
+    if not requested:
+        return text_result("select_browser needs a `browser` name. Call list_browsers to see them.", True)
+    target = resolve_browser(session_id, requested)
+    session_browser[session_id] = target.instance_id
+    return text_result(f"Browser '{target.name}' is now the default for this session.")
+
+
+def call_extension_sync(msg: dict, timeout: float = 30.0, session_id: str = None, client=None) -> dict:
     """Forward an MCP request to the extension and wait for its JSON-RPC response.
 
     Each agent numbers its own requests from 1, so the client id is swapped for a
@@ -425,23 +591,38 @@ def call_extension_sync(msg: dict, timeout: float = 30.0, session_id: str = None
     """
     client_id = msg.get("id")
     internal_id = f"bmx-{next(_internal_ids)}"
+    session_id = session_id or LOCAL_SESSION_ID
 
     def reply(resp: dict) -> dict:
         resp = dict(resp)
         resp["id"] = client_id
         return resp
 
-    with extension_lock:
-        client = extension_client if extension_client and extension_client.alive else None
-    if not client:
-        return reply({
-            "jsonrpc": "2.0",
-            "error": {"code": -32000, "message": "Browser extension not connected. Open Browser MCP X and click Start."}
-        })
-
     out = dict(fix_args_mojibake(msg))
+    is_tool_call = msg.get("method") == "tools/call"
+    requested = None
+    if is_tool_call:
+        params = dict(out.get("params") or {})
+        args = dict(params.get("arguments") or {})
+        requested = str(args.pop("browser", "") or "").strip() or None
+        params["arguments"] = args
+        out["params"] = params
+        if params.get("name") in ("list_browsers", "select_browser"):
+            try:
+                return reply({"jsonrpc": "2.0", "result": handle_relay_tool(params["name"], {**args, "browser": requested}, session_id)})
+            except RoutingError as e:
+                return reply({"jsonrpc": "2.0", "result": text_result(str(e), True)})
+
+    if client is None:
+        try:
+            client = resolve_browser(session_id, requested)
+        except RoutingError as e:
+            if is_tool_call:
+                return reply({"jsonrpc": "2.0", "result": text_result(f"[Browser MCP X] {e}", True)})
+            return reply({"jsonrpc": "2.0", "error": {"code": -32000, "message": str(e)}})
+
     out["id"] = internal_id
-    out["sessionId"] = session_id or LOCAL_SESSION_ID
+    out["sessionId"] = session_id
     response_queue = queue.Queue(maxsize=1)
     with pending_lock:
         pending_responses[internal_id] = response_queue
@@ -449,17 +630,17 @@ def call_extension_sync(msg: dict, timeout: float = 30.0, session_id: str = None
         if not client.send(json.dumps(out, ensure_ascii=False)):
             return reply({
                 "jsonrpc": "2.0",
-                "error": {"code": -32001, "message": "Failed to send request to Browser MCP X extension."}
+                "error": {"code": -32001, "message": f"Failed to send request to browser '{client.name}'."}
             })
         try:
             resp = response_queue.get(timeout=timeout)
-            if msg.get("method") == "tools/call":
-                resp = annotate_browser_switch(resp, session_id or LOCAL_SESSION_ID, client)
+            if is_tool_call:
+                resp = annotate_browser_switch(resp, session_id, client)
             return reply(resp)
         except queue.Empty:
             return reply({
                 "jsonrpc": "2.0",
-                "error": {"code": -32002, "message": f"Timeout waiting for Browser MCP X response after {timeout}s."}
+                "error": {"code": -32002, "message": f"Timeout waiting for browser '{client.name}' after {timeout}s."}
             })
     finally:
         with pending_lock:
@@ -490,12 +671,16 @@ def save_cached_tools(tools: list):
 def get_tools_list() -> list:
     """Live list from the extension; else tools.json; else the last list the extension reported."""
     if is_extension_connected() or wait_for_extension(5.0):
-        resp = call_extension_sync({"jsonrpc": "2.0", "id": "tools-list", "method": "tools/list"}, timeout=10.0)
-        tools = resp.get("result", {}).get("tools")
-        if isinstance(tools, list) and tools:
-            save_cached_tools(tools)
-            return tools
-    return load_tools_file() or load_cached_tools() or []
+        with extension_lock:
+            live = live_clients()
+        if live:
+            resp = call_extension_sync({"jsonrpc": "2.0", "id": "tools-list", "method": "tools/list"},
+                                       timeout=10.0, client=live[0])
+            tools = resp.get("result", {}).get("tools")
+            if isinstance(tools, list) and tools:
+                save_cached_tools(tools)
+                return with_relay_tools(tools)
+    return with_relay_tools(load_tools_file() or load_cached_tools() or [])
 
 
 def send_stdio(msg: dict):
@@ -610,13 +795,15 @@ class StatusHandler(BaseHTTPRequestHandler):
         if not self._local_request_only():
             return self._forbid()
         with extension_lock:
-            client = extension_client if extension_client and extension_client.alive else None
+            live = live_clients()
+            labels = browser_labels(live)
+            browsers = [{"name": labels[c.instance_id], "id": c.instance_id, "ai_access": c.mode} for c in live]
 
         status = {
             "name": "browser-mcp-x",
             "version": VERSION,
-            "extension_connected": bool(client),
-            "active_browser": client.name if client else None,
+            "extension_connected": bool(live),
+            "browsers": browsers,
             "ws_port": WS_PORT,
             "mcp_port": MCP_PORT,
             "tools": [t["name"] for t in (load_tools_file() or load_cached_tools() or [])],
@@ -631,12 +818,12 @@ class StatusHandler(BaseHTTPRequestHandler):
         if not self._local_request_only():
             return self._forbid()
         if self.path == "/restart-ws":
-            global extension_client
             with extension_lock:
-                was_connected = bool(extension_client and extension_client.alive)
-                if extension_client:
-                    extension_client.close()
-                extension_client = None
+                connected = list(clients.values())
+                clients.clear()
+            for c in connected:
+                c.close()
+            was_connected = bool(connected)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()

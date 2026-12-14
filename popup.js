@@ -4,6 +4,12 @@
 
 let isRunning = false;
 
+const ACCESS_HINTS = {
+  auto: "AI may use this browser when it picks it.",
+  force: "Every agent works only in this browser.",
+  block: "AI may not use this browser."
+};
+
 function refreshStatus() {
   chrome.runtime.sendMessage({ type: "GET_STATUS" }, (status) => {
     if (!status) return;
@@ -17,7 +23,7 @@ function refreshStatus() {
 refreshStatus();
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (["CLIENT_CONNECTED", "CLIENT_DISCONNECTED", "RELAY_STANDBY", "RELAY_TAKEN_OVER"].includes(msg.type)) {
+  if (["CLIENT_CONNECTED", "CLIENT_DISCONNECTED", "AI_ACCESS_CHANGED"].includes(msg.type)) {
     setTimeout(refreshStatus, 150);
   }
 });
@@ -27,8 +33,8 @@ function toggleServer() {
   chrome.runtime.sendMessage({ type }, () => refreshStatus());
 }
 
-function takeOver() {
-  chrome.runtime.sendMessage({ type: "TAKE_OVER" }, () => setTimeout(refreshStatus, 500));
+function setAiAccess(aiAccess) {
+  chrome.runtime.sendMessage({ type: "SET_AI_ACCESS", aiAccess }, () => refreshStatus());
 }
 
 function saveBrowserName() {
@@ -43,52 +49,47 @@ function saveBrowserName() {
   });
 }
 
+function updateAccessUI(status) {
+  const mode = status.aiAccess || "auto";
+  document.querySelectorAll("#accessToggle button").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
+  });
+  document.getElementById("accessHint").textContent = ACCESS_HINTS[mode] || ACCESS_HINTS.auto;
+
+  const note = document.getElementById("relayNote");
+  note.hidden = !status.forcedBy;
+  if (status.forcedBy) note.textContent = `Force moved to "${status.forcedBy}". This browser is back to Auto.`;
+}
+
 function updateUI(status = {}) {
   const btn = document.getElementById("startBtn");
-  const takeoverBtn = document.getElementById("takeoverBtn");
   const dot = document.getElementById("statusDot");
   const text = document.getElementById("statusText");
   const ws = document.getElementById("wsStatus");
-  const note = document.getElementById("relayNote");
-  const state = status.relayState;
-  const other = status.activeBrowser ? `"${status.activeBrowser}"` : "another browser";
+
+  updateAccessUI(status);
 
   btn.textContent = isRunning ? "Stop" : "Start";
   btn.className = isRunning ? "btn btn-danger" : "btn btn-primary";
   ws.textContent = isRunning ? "ws://localhost:9274" : "—";
   ws.style.color = isRunning ? "#f472b6" : "#a291b5";
 
-  note.hidden = true;
-  takeoverBtn.hidden = true;
-
   if (!isRunning) {
     dot.className = "status-dot dot-off";
     text.textContent = "Stopped";
-    if (state === "taken_over") {
-      note.textContent = `Agent control moved to ${other}. This browser will not reconnect until you start it again.`;
-      note.hidden = false;
-      takeoverBtn.hidden = false;
-    }
     return;
   }
 
-  if (state === "standby") {
-    dot.className = "status-dot dot-waiting";
-    text.textContent = "Standby";
-    note.textContent = `Agent is controlling ${other}. This browser takes over only when that one stops, or when you click below.`;
-    note.hidden = false;
-    takeoverBtn.hidden = false;
-    return;
-  }
-
-  const active = state === "active" || status.clients > 0;
-  dot.className = active ? "status-dot dot-on" : "status-dot dot-waiting";
-  text.textContent = active ? "Active" : "Connecting";
+  const connected = status.relayState === "active" || status.clients > 0;
+  dot.className = connected ? "status-dot dot-on" : "status-dot dot-waiting";
+  text.textContent = connected ? "Connected" : "Connecting";
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("startBtn").addEventListener("click", toggleServer);
-  document.getElementById("takeoverBtn").addEventListener("click", takeOver);
+  document.querySelectorAll("#accessToggle button").forEach((btn) => {
+    btn.addEventListener("click", () => setAiAccess(btn.dataset.mode));
+  });
   const nameInput = document.getElementById("browserName");
   nameInput.addEventListener("change", saveBrowserName);
   nameInput.addEventListener("keydown", (e) => {

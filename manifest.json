@@ -1,6 +1,6 @@
 {
   "name": "Browser MCP X — AI Browser Control via MCP",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Turn Chrome into an MCP server. AI agents control your browser: navigate, click, type, screenshot. Zero setup.",
   "manifest_version": 3,
   "homepage_url": "https://github.com/quangngthanh/browser-mcp-x",

@@ -247,21 +247,49 @@
     padding: 8px 10px;
   }
 
-  .relay-note[hidden],
-  .btn[hidden] {
+  .relay-note[hidden] {
     display: none;
   }
 
-  .btn-secondary {
-    background: rgba(244, 114, 182, 0.1);
-    color: #f9a8d4;
-    border: 1.5px solid rgba(244, 114, 182, 0.4);
-    margin-top: 8px;
+  .access-toggle {
+    display: flex;
+    background: rgba(9, 5, 16, 0.5);
+    border: 1px solid rgba(244, 114, 182, 0.2);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
   }
 
-  .btn-secondary:hover {
-    background: rgba(244, 114, 182, 0.2);
+  .access-toggle button {
+    font-family: 'Inter', sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+    color: #a291b5;
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    padding: 3px 9px;
+    cursor: pointer;
+  }
+
+  .access-toggle button:hover {
     color: #ffffff;
+  }
+
+  .access-toggle button[aria-pressed="true"] {
+    color: #ffffff;
+    background: rgba(244, 114, 182, 0.35);
+  }
+
+  .access-toggle button[data-mode="block"][aria-pressed="true"] {
+    background: rgba(107, 114, 128, 0.6);
+  }
+
+  .access-hint {
+    font-size: 11px;
+    line-height: 1.4;
+    color: #a291b5;
+    margin-top: -4px;
   }
 
   .btn-danger {
@@ -424,6 +452,15 @@
     <input class="name-input" id="browserName" maxlength="60" spellcheck="false" placeholder="e.g. Work">
   </div>
   <div class="status-item">
+    <span class="status-label">AI access</span>
+    <div class="access-toggle" id="accessToggle" role="group" aria-label="AI access">
+      <button type="button" data-mode="auto" aria-pressed="true">Auto</button>
+      <button type="button" data-mode="force" aria-pressed="false">Force</button>
+      <button type="button" data-mode="block" aria-pressed="false">Block</button>
+    </div>
+  </div>
+  <p class="access-hint" id="accessHint"></p>
+  <div class="status-item">
     <span class="status-label">Server Status</span>
     <span class="status-value">
       <span class="status-dot dot-off" id="statusDot"></span>
@@ -436,7 +473,6 @@
   </div>
   <div class="relay-note" id="relayNote" hidden></div>
   <button class="btn btn-primary" id="startBtn">Start</button>
-  <button class="btn btn-secondary" id="takeoverBtn" hidden>Use this browser</button>
 </div>
 
 

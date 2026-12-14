@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════
 
 const MCP_PORT = 9275;
-const MCP_VERSION = "0.4.1";
+const MCP_VERSION = "0.5.0";
 let wsServer = null;
 let wsClients = new Set();
 let isRunning = false;
@@ -2229,9 +2229,23 @@ async function getBrowserIdentity() {
   return { instanceId, browserName };
 }
 
-async function sendStartToOffscreen(takeover = false) {
+async function sendStartToOffscreen() {
   const { instanceId, browserName } = await getBrowserIdentity();
-  chrome.runtime.sendMessage({ type: "START_MCP_SERVER", instanceId, browserName, takeover }).catch(() => {});
+  const { aiAccess } = await chrome.storage.local.get("aiAccess");
+  chrome.runtime.sendMessage({ type: "START_MCP_SERVER", instanceId, browserName, aiAccess: aiAccess || "auto" }).catch(() => {});
+}
+
+const AI_ACCESS_BADGES = {
+  auto: { text: "ON", color: "#52B788" },
+  force: { text: "PIN", color: "#DB2777" },
+  block: { text: "BLK", color: "#6B7280" }
+};
+
+async function applyConnectedBadge() {
+  const { aiAccess } = await chrome.storage.local.get("aiAccess");
+  const badge = AI_ACCESS_BADGES[aiAccess] || AI_ACCESS_BADGES.auto;
+  chrome.action.setBadgeText({ text: badge.text });
+  chrome.action.setBadgeBackgroundColor({ color: badge.color });
 }
 
 let lifecycleQueue = Promise.resolve();
@@ -2250,14 +2264,14 @@ function stopServer(options) {
   return runLifecycle(() => doStopServer(options));
 }
 
-async function doStartServer({ takeover = false } = {}) {
+async function doStartServer() {
   try {
     const created = await ensureOffscreenDocument();
     isRunning = true;
     const state = { mcpRunning: true, mcpPort: MCP_PORT, userEnabled: true };
-    if (created || takeover) Object.assign(state, { relayState: "connecting", activeBrowser: null });
+    if (created) state.relayState = "connecting";
     await chrome.storage.local.set(state);
-    setTimeout(() => sendStartToOffscreen(takeover), 100);
+    setTimeout(sendStartToOffscreen, 100);
   } catch (e) {
     console.error("[Browser MCP X] Failed to start:", e);
     chrome.runtime.sendMessage({ type: "START_ERROR", error: e.message || String(e) });
@@ -2272,7 +2286,7 @@ function autoStartIfEnabled() {
   });
 }
 
-async function doStopServer({ userEnabled = false, relayState = "stopped", activeBrowser = null } = {}) {
+async function doStopServer({ userEnabled = false, relayState = "stopped" } = {}) {
   chrome.runtime.sendMessage({ type: "STOP_MCP_SERVER" }).catch(() => {});
 
   try {
@@ -2283,7 +2297,7 @@ async function doStopServer({ userEnabled = false, relayState = "stopped", activ
   isRunning = false;
   connectedAgent = null;
   wsClients.clear();
-  chrome.storage.local.set({ mcpRunning: false, mcpPort: null, agentConnected: false, userEnabled, relayState, activeBrowser });
+  chrome.storage.local.set({ mcpRunning: false, mcpPort: null, agentConnected: false, userEnabled, relayState });
   chrome.action.setBadgeText({ text: "" });
   clearAllAgentFrames();
 }
@@ -2305,9 +2319,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     isRunning = true;
     connectedAgent = msg.clientId;
     wsClients.add(msg.clientId);
-    chrome.storage.local.set({ mcpRunning: true, agentConnected: true, relayState: "active", activeBrowser: null });
-    chrome.action.setBadgeText({ text: "ON" });
-    chrome.action.setBadgeBackgroundColor({ color: "#52B788" });
+    chrome.storage.local.set({ mcpRunning: true, agentConnected: true, relayState: "active" });
+    applyConnectedBadge();
     restoreAgentContext();
     sendResponse({ ok: true });
     return false;
@@ -2331,26 +2344,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
-  if (msg.type === "RELAY_STANDBY") {
-    wsClients.clear();
-    connectedAgent = null;
-    chrome.storage.local.set({ agentConnected: false, relayState: "standby", activeBrowser: msg.activeBrowser || null });
-    chrome.action.setBadgeText({ text: "WAIT" });
-    chrome.action.setBadgeBackgroundColor({ color: "#A16207" });
-    clearAllAgentFrames();
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.type === "RELAY_TAKEN_OVER") {
-    stopServer({ userEnabled: false, relayState: "taken_over", activeBrowser: msg.activeBrowser || null });
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.type === "TAKE_OVER") {
-    startServer({ takeover: true }).then(() => sendResponse({ ok: true }));
+  if (msg.type === "SET_AI_ACCESS") {
+    const aiAccess = AI_ACCESS_BADGES[msg.aiAccess] ? msg.aiAccess : "auto";
+    chrome.storage.local.set({ aiAccess, forcedBy: null }).then(() => {
+      chrome.runtime.sendMessage({ type: "APPLY_AI_ACCESS", aiAccess }).catch(() => {});
+      if (wsClients.size) applyConnectedBadge();
+      sendResponse({ ok: true });
+    });
     return true;
+  }
+
+  if (msg.type === "AI_ACCESS_CHANGED") {
+    chrome.storage.local.set({ aiAccess: msg.aiAccess, forcedBy: msg.forcedBy || null }).then(() => {
+      if (wsClients.size) applyConnectedBadge();
+    });
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (msg.type === "SET_BROWSER_NAME") {
@@ -2365,7 +2374,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "GET_STATUS") {
     Promise.all([
-      chrome.storage.local.get(["mcpRunning", "agentConnected", "relayState", "activeBrowser"]),
+      chrome.storage.local.get(["mcpRunning", "agentConnected", "relayState", "aiAccess", "forcedBy"]),
       chrome.offscreen.hasDocument().catch(() => false),
       getBrowserIdentity()
     ]).then(([stored, hasOffscreen, identity]) => {
@@ -2376,7 +2385,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         clients: wsClients.size || (stored.agentConnected ? 1 : 0),
         hasOffscreen,
         relayState: running ? stored.relayState || "connecting" : stored.relayState || "stopped",
-        activeBrowser: stored.activeBrowser || null,
+        aiAccess: stored.aiAccess || "auto",
+        forcedBy: stored.forcedBy || null,
         browserName: identity.browserName
       });
     });

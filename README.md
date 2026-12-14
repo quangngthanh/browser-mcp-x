@@ -66,12 +66,16 @@ Click the Browser MCP X extension icon → **Start**
 
 ### Multiple Chrome profiles / instances
 
-The relay drives one browser at a time. Give each browser a name in the popup (e.g. "Work", "Personal").
+Every started browser stays connected to the relay. Give each one a name in the popup (e.g. "Work", "Personal").
 
-- The first browser to connect is **Active**; others wait in **Standby** and never steal control on reconnect.
+- The agent sees `list_browsers` and `select_browser`, and every tool takes an optional `browser` argument to run one call in a specific browser. Without it, calls go to the browser selected for the session, else the first connected one.
+- Each session (agent) keeps its own selection, so two agents can work in two profiles at the same time.
+- **AI access** in the popup controls each browser:
+  - **Auto**: the agent may use it.
+  - **Force**: every call from every agent runs here; calls that target another browser are refused. Only one browser can be forced; forcing another sets this one back to Auto.
+  - **Block**: stays connected, but the agent may not use it.
 - **Stop** is remembered: a stopped browser stays off across restarts until you click Start again.
-- **Use this browser** in the popup takes control explicitly; the previous browser stops and will not reconnect by itself.
-- `get_tabs` / `get_page_info` include the active browser's name, and the agent gets a warning on the next tool call whenever the active browser changes.
+- Tab IDs belong to one browser. The agent is told whenever a call runs in a different browser from the previous one.
 
 ## 37 MCP Tools
 
