@@ -172,13 +172,17 @@ async function agentGroupTitle() {
 
 async function resolveAgentGroup() {
   let group = aiGroupId !== null ? await chrome.tabGroups.get(aiGroupId).catch(() => null) : null;
+  let outdated = group?.title === LEGACY_AGENT_GROUP_TITLE;
   if (!group) {
     const title = await agentGroupTitle();
     const groups = await chrome.tabGroups.query({}).catch(() => []);
-    group = groups.find(g => g.title === title) || groups.find(g => g.title === LEGACY_AGENT_GROUP_TITLE) || null;
+    group = groups.find(g => g.title === title)
+      || groups.find(g => g.title === LEGACY_AGENT_GROUP_TITLE || g.title?.startsWith(AGENT_GROUP_PREFIX))
+      || null;
+    outdated = Boolean(group && group.title !== title);
   }
   aiGroupId = group ? group.id : null;
-  if (group?.title === LEGACY_AGENT_GROUP_TITLE) await renameAgentGroup();
+  if (outdated) await renameAgentGroup();
 }
 
 async function renameAgentGroup() {
@@ -2259,20 +2263,22 @@ const AI_ACCESS_BADGES = {
 const AGENT_ACTIVE_BADGE = { text: "AI", color: "#EA580C" };
 const AGENT_ACTIVE_MS = 2 * 60 * 1000;
 const AGENT_ACTIVE_ALARM = "browsermcpx-agent-active";
-let lastAgentActivityAt = 0;
+const READY_BADGE_COLOR = "#6B7280";
 
 function markAgentActive() {
-  lastAgentActivityAt = Date.now();
+  const lastAgentActivityAt = Date.now();
   chrome.alarms.create(AGENT_ACTIVE_ALARM, { when: lastAgentActivityAt + AGENT_ACTIVE_MS });
-  applyConnectedBadge();
+  chrome.storage.session.set({ lastAgentActivityAt }).then(applyConnectedBadge);
 }
 
 async function applyConnectedBadge() {
   const { aiAccess, agentConnected, mcpRunning } = await chrome.storage.local.get(["aiAccess", "agentConnected", "mcpRunning"]);
   if (!agentConnected) {
     chrome.action.setBadgeText({ text: mcpRunning ? "RDY" : "" });
+    chrome.action.setBadgeBackgroundColor({ color: READY_BADGE_COLOR });
     return;
   }
+  const { lastAgentActivityAt = 0 } = await chrome.storage.session.get("lastAgentActivityAt");
   const mode = AI_ACCESS_BADGES[aiAccess] ? aiAccess : "auto";
   const active = mode === "auto" && Date.now() - lastAgentActivityAt < AGENT_ACTIVE_MS;
   const badge = active ? AGENT_ACTIVE_BADGE : AI_ACCESS_BADGES[mode];
@@ -2362,8 +2368,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     wsClients.delete(msg.clientId);
     if (wsClients.size === 0) {
       connectedAgent = null;
-      chrome.storage.local.set({ agentConnected: false, relayState: "connecting" });
-      chrome.action.setBadgeText({ text: isRunning ? "RDY" : "" });
+      chrome.storage.local.set({ agentConnected: false, relayState: "connecting" }).then(applyConnectedBadge);
     }
     persistAgentContext();
     sendResponse({ ok: true });
@@ -2407,6 +2412,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await ensureAgentContext();
         await resolveAgentGroup();
         await renameAgentGroup();
+        persistAgentContext();
       }).catch(() => {});
     });
     return true;
