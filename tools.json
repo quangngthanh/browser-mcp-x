@@ -96,7 +96,7 @@
   },
   {
     "name": "get_tabs",
-    "description": "List all open tabs with their IDs, titles, and URLs. Each agent session owns its own tab(s) in the BrowserMCPX group: the result includes your sessionId and currentTabId, and each tab has owner = 'you' | 'other-agent' | 'free'. Do not drive tabs owned by another agent.",
+    "description": "List all open tabs with their IDs, titles, and URLs. Each agent session owns its own tab(s) in the agent tab group (titled 'MCPX · <browser name>', see `browser`): the result includes your sessionId and currentTabId, and each tab has owner = 'you' | 'other-agent' | 'free'. Do not drive tabs owned by another agent.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -104,7 +104,7 @@
   },
   {
     "name": "switch_tab",
-    "description": "Make a BrowserMCPX group tab your session's current tab. Fails if the tab is outside the group or in use by another agent session.",
+    "description": "Make an agent tab group ('MCPX · <browser name>') tab your session's current tab. Fails if the tab is outside the group or in use by another agent session.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -225,7 +225,7 @@
   },
   {
     "name": "create_tab",
-    "description": "Create a new tab with an optional URL. The tab joins the BrowserMCPX group and is owned by your session (other agents will not take it); it becomes your current tab only if you have none yet. Opens in the background by default so it doesn't steal focus from the user; pass active=true to foreground it. Pass newWindow=true to open it in a separate Chrome window (same profile/session) instead of the current window.",
+    "description": "Create a new tab with an optional URL. The tab joins the agent tab group ('MCPX · <browser name>') and is owned by your session (other agents will not take it); it becomes your current tab only if you have none yet. Opens in the background by default so it doesn't steal focus from the user; pass active=true to foreground it. Pass newWindow=true to open it in a separate Chrome window (same profile/session) instead of the current window.",
     "inputSchema": {
       "type": "object",
       "properties": {
