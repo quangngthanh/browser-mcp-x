@@ -170,20 +170,20 @@ async function agentGroupTitle() {
   return AGENT_GROUP_PREFIX + browserName;
 }
 
-function isAgentGroupTitle(title) {
-  return title === LEGACY_AGENT_GROUP_TITLE || Boolean(title?.startsWith(AGENT_GROUP_PREFIX));
-}
-
 async function resolveAgentGroup() {
   let group = aiGroupId !== null ? await chrome.tabGroups.get(aiGroupId).catch(() => null) : null;
   if (!group) {
+    const title = await agentGroupTitle();
     const groups = await chrome.tabGroups.query({}).catch(() => []);
-    group = groups.find(g => isAgentGroupTitle(g.title)) || null;
+    group = groups.find(g => g.title === title) || groups.find(g => g.title === LEGACY_AGENT_GROUP_TITLE) || null;
   }
   aiGroupId = group ? group.id : null;
-  if (!group) return;
-  const title = await agentGroupTitle();
-  if (group.title !== title) await chrome.tabGroups.update(group.id, { title }).catch(() => {});
+  if (group?.title === LEGACY_AGENT_GROUP_TITLE) await renameAgentGroup();
+}
+
+async function renameAgentGroup() {
+  if (aiGroupId === null) return;
+  await chrome.tabGroups.update(aiGroupId, { title: await agentGroupTitle() }).catch(() => {});
 }
 
 async function addTabToAgentGroup(tabId) {
@@ -316,11 +316,7 @@ function closeIdleAgentTabs() {
 chrome.alarms.create(IDLE_SWEEP_ALARM, { periodInMinutes: 30 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === IDLE_SWEEP_ALARM) closeIdleAgentTabs().catch(() => {});
-  if (alarm.name === AGENT_ACTIVE_ALARM) {
-    chrome.storage.local.get("agentConnected").then(({ agentConnected }) => {
-      if (agentConnected) applyConnectedBadge();
-    });
-  }
+  if (alarm.name === AGENT_ACTIVE_ALARM) applyConnectedBadge();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -508,6 +504,7 @@ async function handleMcpRequest(message) {
         break;
 
       case "tools/call":
+        markAgentActive();
         result = await executeTool(params.name, fixArgsMojibake(params.arguments || {}), null, message.sessionId || DEFAULT_SESSION_ID);
         break;
 
@@ -632,7 +629,6 @@ async function executeTool(toolName, args, overrideTabId = null, sessionId = DEF
   }
 
   if (tab) touchSession(sessionId, tab.id);
-  markAgentActive();
 
   if (tab && tab.id && !["handle_dialog", "close_tab", "switch_tab"].includes(toolName)) {
     await showAgentFrame(tab.id);
@@ -2272,9 +2268,14 @@ function markAgentActive() {
 }
 
 async function applyConnectedBadge() {
-  const { aiAccess } = await chrome.storage.local.get("aiAccess");
-  const active = Date.now() - lastAgentActivityAt < AGENT_ACTIVE_MS;
-  const badge = active ? AGENT_ACTIVE_BADGE : AI_ACCESS_BADGES[aiAccess] || AI_ACCESS_BADGES.auto;
+  const { aiAccess, agentConnected, mcpRunning } = await chrome.storage.local.get(["aiAccess", "agentConnected", "mcpRunning"]);
+  if (!agentConnected) {
+    chrome.action.setBadgeText({ text: mcpRunning ? "RDY" : "" });
+    return;
+  }
+  const mode = AI_ACCESS_BADGES[aiAccess] ? aiAccess : "auto";
+  const active = mode === "auto" && Date.now() - lastAgentActivityAt < AGENT_ACTIVE_MS;
+  const badge = active ? AGENT_ACTIVE_BADGE : AI_ACCESS_BADGES[mode];
   chrome.action.setBadgeText({ text: badge.text });
   chrome.action.setBadgeBackgroundColor({ color: badge.color });
 }
@@ -2402,7 +2403,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     chrome.storage.local.set({ browserName }).then(() => {
       sendResponse({ ok: true });
-      resolveAgentGroup().catch(() => {});
+      withAgentLock(async () => {
+        await ensureAgentContext();
+        await resolveAgentGroup();
+        await renameAgentGroup();
+      }).catch(() => {});
     });
     return true;
   }

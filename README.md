@@ -74,7 +74,7 @@ Every started browser stays connected to the relay. Give each one a name in the 
   - **Auto**: the agent may use it.
   - **Force**: every call from every agent runs here; calls that target another browser are refused. Only one browser can be forced; forcing another sets this one back to Auto.
   - **Block**: stays connected, but the agent may not use it.
-- Agent tabs are grouped as **MCPX · &lt;browser name&gt;**, and the icon badge shows **AI** (orange) while an agent is driving that browser, going back to ON/PIN/BLK about 2 minutes after the last call.
+- Agent tabs are grouped as **MCPX · &lt;browser name&gt;**, and the icon badge shows **AI** (orange) while an agent is driving that browser in Auto mode (PIN/BLK still show as is), going back to ON about 2 minutes after the last call.
 - **Stop** is remembered: a stopped browser stays off across restarts until you click Start again.
 - Tab IDs belong to one browser. The agent is told whenever a call runs in a different browser from the previous one.
 
